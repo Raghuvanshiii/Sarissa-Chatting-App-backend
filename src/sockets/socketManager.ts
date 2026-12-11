@@ -458,9 +458,13 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
               populate: { path: 'senderId', select: 'fullName username avatar' },
             });
 
-          // Broadcast to all sockets in conversation room
+          // Broadcast to conversation room and participants' personal rooms
           const roomName = `conversation:${conversationId}`;
-          io?.to(roomName).emit('message:new', populatedMessage);
+          const participantRooms = (conversation?.participants || []).map(
+            (p: any) => `user:${(p?._id || p)?.toString()}`
+          );
+          const targetRooms = [roomName, ...participantRooms];
+          io?.to(targetRooms).emit('message:new', populatedMessage);
 
           logger.info(`Message broadcasted in ${roomName} from @${socket.username}`);
 
@@ -495,10 +499,11 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
 
           if (validIds.length === 0 || !conversationId) return;
 
-          // Update messages: add user to deliveredTo and update status if not yet read
-          await Message.updateMany(
+          // Update messages: add user to deliveredTo and update status if not yet read (receiver only)
+          const deliverResult = await Message.updateMany(
             {
               _id: { $in: validIds },
+              senderId: { $ne: socket.userId },
               deliveredTo: { $ne: socket.userId },
               status: { $ne: 'read' },
             },
@@ -508,12 +513,28 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
             }
           );
 
-          // Broadcast delivery receipt to conversation room
-          io?.to(`conversation:${conversationId}`).emit('message:status_updated', {
-            conversationId,
-            messageIds: validIds,
-            status: 'delivered',
-            userId: socket.userId,
+          if (deliverResult.modifiedCount === 0) {
+            if (typeof callback === 'function') callback({ success: true, updatedCount: 0 });
+            return;
+          }
+
+          // Get conversation participants to ensure multi-device and outside-room delivery sync
+          const conv = await Conversation.findById(conversationId).select('participants').lean();
+          const participantRooms = (conv?.participants || []).map(
+            (p: any) => `user:${(p?._id || p)?.toString()}`
+          );
+          const targetRooms = Array.from(
+            new Set([`conversation:${conversationId}`, ...participantRooms])
+          );
+
+          // Broadcast delivery receipt to conversation room and user participant rooms
+          targetRooms.forEach((room) => {
+            io?.to(room).emit('message:status_updated', {
+              conversationId,
+              messageIds: validIds,
+              status: 'delivered',
+              userId: socket.userId,
+            });
           });
 
           if (typeof callback === 'function') callback({ success: true });
@@ -545,8 +566,22 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
             const validIds = messageIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
             query = {
               _id: { $in: validIds },
+              conversationId,
+              senderId: { $ne: socket.userId },
               readBy: { $ne: socket.userId },
             };
+          }
+
+          // Pre-fetch message IDs so sender receives exact message IDs marked as read
+          const messagesToMark = await Message.find(query).select('_id').lean();
+          const updatedIds = messagesToMark.map((m) => m._id.toString());
+
+          // If no new messages were unread from partner, do not broadcast false read receipts
+          if (updatedIds.length === 0) {
+            if (typeof callback === 'function') {
+              callback({ success: true, updatedCount: 0, messageIds: [] });
+            }
+            return;
           }
 
           const updateResult = await Message.updateMany(query, {
@@ -559,16 +594,39 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
             },
           });
 
-          // Broadcast read receipt to room
-          io?.to(`conversation:${conversationId}`).emit('message:read_receipt', {
-            conversationId,
-            readerId: socket.userId,
-            readAt: new Date().toISOString(),
-            updatedCount: updateResult.modifiedCount,
+          // Get conversation participants to ensure multi-device and room sync
+          const conv = await Conversation.findById(conversationId).select('participants').lean();
+          const participantRooms = (conv?.participants || []).map(
+            (p: any) => `user:${(p?._id || p)?.toString()}`
+          );
+          const targetRooms = Array.from(
+            new Set([`conversation:${conversationId}`, ...participantRooms])
+          );
+
+          // Broadcast read receipt and status updated to all participant rooms
+          targetRooms.forEach((room) => {
+            io?.to(room).emit('message:read_receipt', {
+              conversationId,
+              readerId: socket.userId,
+              readAt: new Date().toISOString(),
+              updatedCount: updateResult.modifiedCount,
+              messageIds: updatedIds,
+            });
+
+            io?.to(room).emit('message:status_updated', {
+              conversationId,
+              messageIds: updatedIds,
+              status: 'read',
+              userId: socket.userId,
+            });
           });
 
           if (typeof callback === 'function') {
-            callback({ success: true, updatedCount: updateResult.modifiedCount });
+            callback({
+              success: true,
+              updatedCount: updateResult.modifiedCount,
+              messageIds: updatedIds,
+            });
           }
         } catch (err: unknown) {
           logger.debug('Error in message:read', err);
@@ -641,18 +699,14 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
           await message.save();
           await message.populate('reactions.userId', 'fullName username avatar status');
 
-          // Broadcast to conversation room participants
-          socket.to(`conversation:${conversationId}`).emit('message:reaction_updated', {
-            messageId,
-            conversationId,
-            reactions: message.reactions,
-            userId: socket.userId,
-            emoji: cleanEmoji,
-            action,
-          });
+          // Broadcast to conversation room and participants' personal rooms
+          const reactionConversation = await Conversation.findById(conversationId).select('participants');
+          const participantRooms = (reactionConversation?.participants || []).map(
+            (p: any) => `user:${(p?._id || p)?.toString()}`
+          );
+          const targetRooms = [`conversation:${conversationId}`, ...participantRooms];
 
-          // Also emit to sender socket to ensure sender receives real-time confirmation regardless of room status
-          socket.emit('message:reaction_updated', {
+          io?.to(targetRooms).emit('message:reaction_updated', {
             messageId,
             conversationId,
             reactions: message.reactions,
@@ -755,7 +809,13 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
           message.content = JSON.stringify(pollData);
           await message.save();
 
-          // Broadcast to conversation room and to sender
+          // Broadcast to conversation room and participants' personal rooms
+          const pollConversation = await Conversation.findById(conversationId).select('participants');
+          const participantRooms = (pollConversation?.participants || []).map(
+            (p: any) => `user:${(p?._id || p)?.toString()}`
+          );
+          const targetRooms = [`conversation:${conversationId}`, ...participantRooms];
+
           const updatePayload = {
             messageId,
             conversationId,
@@ -763,8 +823,7 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
             content: message.content,
           };
 
-          socket.to(`conversation:${conversationId}`).emit('poll:updated', updatePayload);
-          socket.emit('poll:updated', updatePayload);
+          io?.to(targetRooms).emit('poll:updated', updatePayload);
 
           if (typeof callback === 'function') {
             callback({ success: true, pollData });
@@ -877,15 +936,14 @@ export const initSocketServer = (httpServer: HttpServer): SocketIOServer => {
             }
           );
 
-          // Broadcast to conversation room (including sender)
-          socket.to(`conversation:${conversationId}`).emit('message:deleted', {
-            messageIds,
-            conversationId,
-            deleteType: 'everyone',
-            deletedBy: socket.userId,
-          });
+          // Broadcast to conversation room and participants' personal rooms
+          const delConversation = await Conversation.findById(conversationId).select('participants');
+          const participantRooms = (delConversation?.participants || []).map(
+            (p: any) => `user:${(p?._id || p)?.toString()}`
+          );
+          const targetRooms = [`conversation:${conversationId}`, ...participantRooms];
 
-          socket.emit('message:deleted', {
+          io?.to(targetRooms).emit('message:deleted', {
             messageIds,
             conversationId,
             deleteType: 'everyone',

@@ -104,10 +104,14 @@ export const sendMessage = async (req: AuthRequest, res: Response): Promise<void
         populate: { path: 'senderId', select: 'fullName username avatar' },
       });
 
-    // Broadcast over Socket.IO room
+    // Broadcast over Socket.IO room and to participants' personal rooms
     try {
       const io = getIO();
-      io.to(`conversation:${conversationId}`).emit('message:new', populatedMessage);
+      const participantRooms = (conversation.participants || []).map(
+        (p: any) => `user:${(p?._id || p)?.toString()}`
+      );
+      const targetRooms = [`conversation:${conversationId}`, ...participantRooms];
+      io.to(targetRooms).emit('message:new', populatedMessage);
     } catch {
       // Socket broadcast failure should not block HTTP response
     }
@@ -158,7 +162,7 @@ export const getConversationMessages = async (req: AuthRequest, res: Response): 
     }
 
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit as string, 10) || 50));
     const skip = (page - 1) * limit;
 
     // Build query filter
@@ -198,7 +202,7 @@ export const getConversationMessages = async (req: AuthRequest, res: Response): 
 
     const [rawMessages, totalCount] = await Promise.all([
       Message.find(messageFilter)
-        .sort({ createdAt: 1 })
+        .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .populate('senderId', 'fullName username avatar status')
@@ -210,6 +214,9 @@ export const getConversationMessages = async (req: AuthRequest, res: Response): 
         .populate('reactions.userId', 'fullName username avatar status'),
       Message.countDocuments(messageFilter),
     ]);
+
+    // Reverse to chronological order (oldest to newest) for client rendering
+    rawMessages.reverse();
 
     // Sanitize any messages that are deleted for everyone so sensitive content is never exposed
     const messages = rawMessages.map((m) => {
@@ -275,6 +282,24 @@ export const markConversationAsRead = async (
     }
 
     // Find and update all unread messages in this conversation for this user
+    const unreadMessages = await Message.find({
+      conversationId,
+      senderId: { $ne: currentUserId },
+      readBy: { $ne: currentUserId },
+    })
+      .select('_id')
+      .lean();
+    const updatedIds = unreadMessages.map((m) => m._id.toString());
+
+    if (updatedIds.length === 0) {
+      res.status(200).json({
+        success: true,
+        message: 'No unread messages',
+        updatedCount: 0,
+      });
+      return;
+    }
+
     const updateResult = await Message.updateMany(
       {
         conversationId,
@@ -292,14 +317,31 @@ export const markConversationAsRead = async (
       }
     );
 
-    // Broadcast read receipt over Socket.IO room
+    // Broadcast read receipt over Socket.IO room & user rooms
     try {
       const io = getIO();
-      io.to(`conversation:${conversationId}`).emit('message:read_receipt', {
-        conversationId,
-        readerId: currentUserId,
-        readAt: new Date().toISOString(),
-        updatedCount: updateResult.modifiedCount,
+      const participantRooms = (conversation.participants || []).map(
+        (p: any) => `user:${(p?._id || p)?.toString()}`
+      );
+      const targetRooms = Array.from(
+        new Set([`conversation:${conversationId}`, ...participantRooms])
+      );
+
+      targetRooms.forEach((room) => {
+        io.to(room).emit('message:read_receipt', {
+          conversationId,
+          readerId: currentUserId,
+          readAt: new Date().toISOString(),
+          updatedCount: updateResult.modifiedCount,
+          messageIds: updatedIds,
+        });
+
+        io.to(room).emit('message:status_updated', {
+          conversationId,
+          messageIds: updatedIds,
+          status: 'read',
+          userId: currentUserId,
+        });
       });
     } catch {
       // socket broadcast error should not fail HTTP response
@@ -536,10 +578,15 @@ export const deleteMessages = async (req: AuthRequest, res: Response): Promise<v
       }
     );
 
-    // Broadcast to conversation room
+    // Broadcast to conversation room and participants' personal rooms
     try {
       const io = getIO();
-      io.to(`conversation:${conversationId}`).emit('message:deleted', {
+      const targetConversation = await Conversation.findById(conversationId).select('participants');
+      const participantRooms = (targetConversation?.participants || []).map(
+        (p: any) => `user:${(p?._id || p)?.toString()}`
+      );
+      const targetRooms = [`conversation:${conversationId}`, ...participantRooms];
+      io.to(targetRooms).emit('message:deleted', {
         messageIds,
         conversationId,
         deleteType: 'everyone',

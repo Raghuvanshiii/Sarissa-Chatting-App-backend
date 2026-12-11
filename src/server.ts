@@ -67,6 +67,19 @@ app.get('/', (_req: Request, res: Response) => {
   });
 });
 
+// Lightweight health check endpoint for free uptime monitors (keeps Render free tier service awake)
+app.get(['/api/health', '/health'], (req: Request, res: Response) => {
+  if (req.query.details === 'true') {
+    return res.status(200).json({
+      status: 'OK',
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+      environment: env.NODE_ENV
+    });
+  }
+  res.status(200).send('OK');
+});
+
 // API routes
 app.use('/api', apiRoutes);
 
